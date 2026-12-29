@@ -311,6 +311,15 @@ class TileScanner(
         /** Newest-first list of raw advertisements seen by the scan callback. */
         fun recentEvents(): List<String> = synchronized(eventsLock) { recentEvents.toList() }
 
+        /** Resets the in-memory diagnostics counters/samples (does not touch scanning). */
+        fun clearDiagnostics() {
+            ignoredAds = 0
+            synchronized(eventsLock) {
+                recentEvents.clear()
+                ignoredSdSamples.clear()
+            }
+        }
+
         /** Candidate-table size per tile name; -1 means key/uuid missing or undecodable. */
         fun candidateSizes(context: Context): Map<String, Int> {
             val out = LinkedHashMap<String, Int>()

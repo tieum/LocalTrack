@@ -13,6 +13,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,8 +26,10 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -50,6 +53,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -151,10 +155,22 @@ object RingLog {
             .format(java.util.Date())
         prefs.edit().putString(KEY_LAST_FAILURE, "$existing (recovered at $stamp)").apply()
     }
+
+    /** Wipes all diagnostic evidence: both log lanes and the stored promote failure. */
+    fun clear() {
+        _lines.value = emptyList()
+        _events.value = emptyList()
+        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.remove(KEY_LINES)
+            ?.remove(KEY_EVENTS)
+            ?.remove(KEY_LAST_FAILURE)
+            ?.apply()
+    }
 }
 
 /** Build marker so one screenshot tells us which build is installed. */
-const val BUILD_MARKER = "12-29q"
+const val BUILD_MARKER = "12-29v"
 
 class MainActivity : ComponentActivity() {
 
@@ -399,6 +415,9 @@ class MainActivity : ComponentActivity() {
         var newTileUuid by remember { mutableStateOf("") }
         var newTileTdt by remember { mutableStateOf("") }
         var editingTile by remember { mutableStateOf<RegisteredTile?>(null) }
+        var removingTile by remember { mutableStateOf<RegisteredTile?>(null) }
+        var tileMenu by remember { mutableStateOf<RegisteredTile?>(null) }
+        var showAddTile by remember { mutableStateOf(false) }
         var editName by remember { mutableStateOf("") }
         var editTdt by remember { mutableStateOf("") }
         var detections by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
@@ -457,6 +476,9 @@ class MainActivity : ComponentActivity() {
                             else -> MaterialTheme.colorScheme.onSurface
                         }
                     )
+                }
+                IconButton(onClick = { showAddTile = true }) {
+                    Text("+", style = MaterialTheme.typography.headlineMedium)
                 }
                 Button(onClick = {
                     if (tracking || armed) {
@@ -563,7 +585,14 @@ class MainActivity : ComponentActivity() {
                 val ringMsg = ringStatus[tile.name]
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // Long-press opens the tile menu (Edit / Remove); no visible
+                            // Edit or Remove buttons, so a stray tap can't touch either.
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = { tileMenu = tile }
+                            ),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -585,19 +614,6 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 Text("Ring")
                             }
-                        }
-                        TextButton(onClick = {
-                            editingTile = tile
-                            editName = tile.name
-                            editTdt = tile.expectedTdt ?: ""
-                        }) {
-                            Text("Edit")
-                        }
-                        TextButton(onClick = {
-                            tileStore.remove(tile.privateId)
-                            tiles = tileStore.tiles()
-                        }) {
-                            Text("Remove")
                         }
                     }
                     if (ringMsg != null) {
@@ -630,259 +646,333 @@ class MainActivity : ComponentActivity() {
             }
             val permsOk = perms.none { it.endsWith("DENIED") }
             val tableSizes = remember(tiles) { TileScanner.candidateSizes(this@MainActivity) }
-            Text(
-                "Diagnostics  (build $BUILD_MARKER)",
-                style = MaterialTheme.typography.titleSmall,
-                color = Color.Gray,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-            Column(
+            // Healthy = nothing for the user to fix right now. When healthy the whole
+            // diagnostics area collapses to one gray line; any problem auto-expands it.
+            // Long-press the header to force-expand/collapse manually (debug sessions).
+            val diagHealthy = permsOk && notificationsAllowed() &&
+                RingLog.lastPromoteFailure() == null &&
+                ContextCompat.checkSelfPermission(
+                    this@MainActivity, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+            var diagExpanded by remember { mutableStateOf<Boolean?>(null) }
+            val showDiag = diagExpanded ?: !diagHealthy
+            var confirmDiagClear by remember { mutableStateOf(false) }
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .combinedClickable(onClick = {}, onLongClick = { diagExpanded = !showDiag }),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Scan: $scanStatus", style = MaterialTheme.typography.bodySmall)
-                // Last foreground-promotion failure, stored outside the ring buffer so
-                // it survives BLE chatter flushing. This is the root-cause evidence for
-                // "couldn't resume" nudges — visible without any log archaeology.
-                val lastFailure = remember(resumeTick) { RingLog.lastPromoteFailure() }
-                if (lastFailure != null) {
-                    Text(
-                        "Last resume failure: $lastFailure",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFC62828)
-                    )
-                }
-                if (ignoredAds > 0) {
-                    Text(
-                        "$ignoredAds non-Tile advertisements received and ignored",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray
-                    )
-                }
-                if (ignoredSdSamples.isNotEmpty()) {
-                    Text(
-                        "Ignored ads that carried service data (ADtype:payload hex):",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray
-                    )
-                    ignoredSdSamples.forEach {
+                Text(
+                    "Diagnostics  (build $BUILD_MARKER)  " + if (diagHealthy) "\u2713" else "\u26a0 needs attention",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (diagHealthy) Color.Gray else Color(0xFFC62828),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
+            if (showDiag) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Text("Scan: $scanStatus", style = MaterialTheme.typography.bodySmall)
+                    // Last foreground-promotion failure, stored outside the ring buffer so
+                    // it survives BLE chatter flushing. This is the root-cause evidence for
+                    // "couldn't resume" nudges — visible without any log archaeology.
+                    val lastFailure = remember(resumeTick) { RingLog.lastPromoteFailure() }
+                    if (lastFailure != null) {
                         Text(
-                            it,
+                            "Last resume failure: $lastFailure",
                             style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
+                            color = Color(0xFFC62828)
                         )
                     }
-                }
-                Text(
-                    "Permissions: " + perms.joinToString("   "),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (permsOk) Color.Gray else Color(0xFFC62828)
-                )
-                if (!notificationsAllowed()) {
-                    Text(
-                        "⚠ Notifications denied — tracking still runs, but the ring alert and " +
-                            "Stop action won't be visible. Grant notification permission in " +
-                            "system settings.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFE65100)
-                    )
-                }
-                // Boot-resume gate: without background location the OS refuses to
-                // promote the tracking service after a reboot (foreground-only
-                // permission + background caller = SecurityException). One tap fixes it.
-                val bgLocGranted = remember(resumeTick) {
-                    ContextCompat.checkSelfPermission(
-                        this@MainActivity, Manifest.permission.ACCESS_BACKGROUND_LOCATION
-                    ) == PackageManager.PERMISSION_GRANTED
-                }
-                if (!bgLocGranted) {
-                    Text(
-                        "⚠ Location is \"while in use\" only — tracking cannot resume by itself " +
-                            "after a reboot. Tap below and choose \"Allow all the time\".",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFE65100)
-                    )
-                    OutlinedButton(onClick = { requestBackgroundLocation() }) {
-                        Text("Allow location all the time")
+                    if (ignoredAds > 0) {
+                        Text(
+                            "$ignoredAds non-Tile advertisements received and ignored",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray
+                        )
                     }
-                }
-                if (!permsOk) {
-                    OutlinedButton(onClick = {
-                        val needed = buildList {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                add(Manifest.permission.BLUETOOTH_SCAN)
-                                add(Manifest.permission.BLUETOOTH_CONNECT)
-                            }
-                            add(Manifest.permission.ACCESS_FINE_LOCATION)
-                        }.filter {
-                            ContextCompat.checkSelfPermission(this@MainActivity, it) !=
-                                PackageManager.PERMISSION_GRANTED
+                    if (ignoredSdSamples.isNotEmpty()) {
+                        Text(
+                            "Ignored ads that carried service data (ADtype:payload hex):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray
+                        )
+                        ignoredSdSamples.forEach {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
-                        if (needed.isNotEmpty()) permissionLauncher.launch(needed.toTypedArray())
-                    }) {
-                        Text("Re-request Bluetooth permissions")
                     }
-                }
-                tiles.forEach { tile ->
-                    val size = tableSizes[tile.name]
                     Text(
-                        buildString {
-                            append("${tile.name}: key ${mask(tile.authKey)}  uuid ${mask(tile.tileUuid)}")
-                            append(if (tile.expectedTdt.isNullOrBlank()) "  tdt ✗" else "  tdt ✓")
-                            append(if (size != null && size > 0) "  table=$size" else "  NO TABLE (key/uuid missing or invalid)")
-                        },
+                        "Permissions: " + perms.joinToString("   "),
                         style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
+                        color = if (permsOk) Color.Gray else Color(0xFFC62828)
                     )
+                    if (!notificationsAllowed()) {
+                        Text(
+                            "⚠ Notifications denied — tracking still runs, but the ring alert and " +
+                                "Stop action won't be visible. Grant notification permission in " +
+                                "system settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFE65100)
+                        )
+                    }
+                    // Boot-resume gate: without background location the OS refuses to
+                    // promote the tracking service after a reboot (foreground-only
+                    // permission + background caller = SecurityException). One tap fixes it.
+                    val bgLocGranted = remember(resumeTick) {
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                    }
+                    if (!bgLocGranted) {
+                        Text(
+                            "⚠ Location is \"while in use\" only — tracking cannot resume by itself " +
+                                "after a reboot. Tap below and choose \"Allow all the time\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFE65100)
+                        )
+                        OutlinedButton(onClick = { requestBackgroundLocation() }) {
+                            Text("Allow location all the time")
+                        }
+                    }
+                    if (!permsOk) {
+                        OutlinedButton(onClick = {
+                            val needed = buildList {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    add(Manifest.permission.BLUETOOTH_SCAN)
+                                    add(Manifest.permission.BLUETOOTH_CONNECT)
+                                }
+                                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                            }.filter {
+                                ContextCompat.checkSelfPermission(this@MainActivity, it) !=
+                                    PackageManager.PERMISSION_GRANTED
+                            }
+                            if (needed.isNotEmpty()) permissionLauncher.launch(needed.toTypedArray())
+                        }) {
+                            Text("Re-request Bluetooth permissions")
+                        }
+                    }
+                    tiles.forEach { tile ->
+                        val size = tableSizes[tile.name]
+                        Text(
+                            buildString {
+                                append("${tile.name}: key ${mask(tile.authKey)}  uuid ${mask(tile.tileUuid)}")
+                                append(if (tile.expectedTdt.isNullOrBlank()) "  tdt ✗" else "  tdt ✓")
+                                append(if (size != null && size > 0) "  table=$size" else "  NO TABLE (key/uuid missing or invalid)")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    if (recentAds.isEmpty()) {
+                        Text(
+                            "No BLE advertisements received yet. Hold a tile right next to the phone " +
+                                "and watch this list. Note: if nRF Connect is CONNECTED to a tile, " +
+                                "that tile stops advertising — disconnect it first.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text("Recent advertisements:", style = MaterialTheme.typography.bodySmall)
+                        recentAds.forEach {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
                 }
-                if (recentAds.isEmpty()) {
+
+                // --- Ring log: raw BLE/GATT events for diagnosing tile-button → phone ring ---
+                val ringLines by RingLog.lines.collectAsState()
+                if (ringLines.isNotEmpty()) {
                     Text(
-                        "No BLE advertisements received yet. Hold a tile right next to the phone " +
-                            "and watch this list. Note: if nRF Connect is CONNECTED to a tile, " +
-                            "that tile stops advertising — disconnect it first.",
-                        style = MaterialTheme.typography.bodySmall
+                        "Ring log:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                     )
-                } else {
-                    Text("Recent advertisements:", style = MaterialTheme.typography.bodySmall)
-                    recentAds.forEach {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                    ) {
+                        ringLines.forEach {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                     }
                 }
-            }
 
-            // --- Ring log: raw BLE/GATT events for diagnosing tile-button → phone ring ---
-            val ringLines by RingLog.lines.collectAsState()
-            if (ringLines.isNotEmpty()) {
-                Text(
-                    "Ring log:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
+                // --- Event log: persisted high-value events only (boot chain, promote
+                // failures/recoveries) — immune to BLE-chatter eviction, own prefs key ---
+                val eventLines by RingLog.events.collectAsState()
+                if (eventLines.isNotEmpty()) {
+                    Text(
+                        "Event log:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                    ) {
+                        eventLines.forEach {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+
+                // Wipe past evidence once a problem is diagnosed or a bug report is done.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
                 ) {
-                    ringLines.forEach {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
+                    TextButton(onClick = { confirmDiagClear = true }) {
+                        Text("Clear", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-            }
+                if (confirmDiagClear) {
+                    AlertDialog(
+                        onDismissRequest = { confirmDiagClear = false },
+                        title = { Text("Clear diagnostics?") },
+                        text = {
+                            Text(
+                                "Deletes the ring log, event log and stored promote failure. " +
+                                    "Scanning, permissions and tiles are unaffected."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                RingLog.clear()
+                                TileScanner.clearDiagnostics()
+                                recentAds = TileScanner.recentEvents()
+                                ignoredAds = 0
+                                ignoredSdSamples = emptyList()
+                                confirmDiagClear = false
+                            }) { Text("Clear") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { confirmDiagClear = false }) { Text("Cancel") }
+                        }
+                    )
+                }
 
-            // --- Event log: persisted high-value events only (boot chain, promote
-            // failures/recoveries) — immune to BLE-chatter eviction, own prefs key ---
-            val eventLines by RingLog.events.collectAsState()
-            if (eventLines.isNotEmpty()) {
-                Text(
-                    "Event log:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    eventLines.forEach {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = newTileName,
-                    onValueChange = { newTileName = it },
-                    label = { Text("Name") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = newTileId,
-                    onValueChange = { newTileId = it },
-                    label = { Text("Private ID") },
-                    singleLine = true,
-                    modifier = Modifier.weight(2f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = newTileKey,
-                    onValueChange = { newTileKey = it },
-                    label = { Text("Auth key (optional — enables ringing)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = newTileUuid,
-                    onValueChange = { newTileUuid = it },
-                    label = { Text("Tile UUID (from cloud fetch)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = newTileTdt,
-                    onValueChange = { newTileTdt = it },
-                    label = { Text("Expected TDT (optional — enables tile-button ringing)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(onClick = {
-                    if (tileStore.add(newTileName, newTileId, newTileKey, newTileTdt, newTileUuid)) {
-                        tiles = tileStore.tiles()
-                        newTileName = ""
-                        newTileId = ""
-                        newTileKey = ""
-                        newTileUuid = ""
-                        newTileTdt = ""
-                    }
-                }) {
-                    Text("Add")
-                }
-            }
-            Text(
-                "The auth key + Tile UUID unlock two-way ringing and presence detection for " +
-                    "modern tiles: their advertised ID rotates through 8641 values derived from " +
-                    "these secrets, which the app computes itself. Without them only old-style " +
-                    "(static-ID) tiles show presence.",
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
 
             Text(
                 "${dayPoints.size} points on this day",
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )
+        }
+
+        // Add-tile window — opened from the "+" in the top bar. Kept off the main
+        // screen because it's a rare, form-heavy flow that would otherwise clutter
+        // the list; all validation/dedup logic lives in tileStore.add().
+        if (showAddTile) {
+            Dialog(onDismissRequest = { showAddTile = false }) {
+                Surface(
+                    shape = MaterialTheme.shapes.extraLarge,
+                    tonalElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth(0.92f)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(24.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text("Add tile", style = MaterialTheme.typography.headlineSmall)
+                        OutlinedTextField(
+                            value = newTileName,
+                            onValueChange = { newTileName = it },
+                            label = { Text("Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 16.dp)
+                        )
+                        OutlinedTextField(
+                            value = newTileId,
+                            onValueChange = { newTileId = it },
+                            label = { Text("Private ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                        OutlinedTextField(
+                            value = newTileKey,
+                            onValueChange = { newTileKey = it },
+                            label = { Text("Auth key (optional — enables ringing)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                        OutlinedTextField(
+                            value = newTileUuid,
+                            onValueChange = { newTileUuid = it },
+                            label = { Text("Tile UUID (from cloud fetch)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                        OutlinedTextField(
+                            value = newTileTdt,
+                            onValueChange = { newTileTdt = it },
+                            label = { Text("Expected TDT (optional — enables tile-button ringing)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                        )
+                        Text(
+                            "The auth key + Tile UUID unlock two-way ringing and presence " +
+                                "detection for modern tiles: their advertised ID rotates through " +
+                                "8641 values derived from these secrets, which the app computes " +
+                                "itself. Without them only old-style (static-ID) tiles show presence.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 12.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                        ) {
+                            TextButton(onClick = {
+                                newTileName = ""
+                                newTileId = ""
+                                newTileKey = ""
+                                newTileUuid = ""
+                                newTileTdt = ""
+                                showAddTile = false
+                            }) {
+                                Text("Cancel")
+                            }
+                            Button(onClick = {
+                                if (tileStore.add(newTileName, newTileId, newTileKey, newTileTdt, newTileUuid)) {
+                                    tiles = tileStore.tiles()
+                                    newTileName = ""
+                                    newTileId = ""
+                                    newTileKey = ""
+                                    newTileUuid = ""
+                                    newTileTdt = ""
+                                    showAddTile = false
+                                }
+                            }) {
+                                Text("Add")
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Edit a registered tile: rename it and/or set its expected TDT config
@@ -919,6 +1009,62 @@ class MainActivity : ComponentActivity() {
                 },
                 dismissButton = {
                     TextButton(onClick = { editingTile = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Tile menu — reachable only via long-press on the tile row.
+        tileMenu?.let { tile ->
+            AlertDialog(
+                onDismissRequest = { tileMenu = null },
+                title = { Text(tile.name) },
+                text = { Text("What do you want to do with this tile?") },
+                confirmButton = {
+                    Button(onClick = {
+                        editingTile = tile
+                        editName = tile.name
+                        editTdt = tile.expectedTdt ?: ""
+                        tileMenu = null
+                    }) {
+                        Text("Edit")
+                    }
+                },
+                dismissButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            removingTile = tile
+                            tileMenu = null
+                        }) {
+                            Text("Remove")
+                        }
+                        TextButton(onClick = { tileMenu = null }) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            )
+        }
+
+        // Remove a registered tile — only reachable via long-press on the tile row,
+        // and always behind this confirmation so it can't happen by accident.
+        removingTile?.let { tile ->
+            AlertDialog(
+                onDismissRequest = { removingTile = null },
+                title = { Text("Remove ${tile.name}?") },
+                text = { Text("The tile stops being scanned for presses and rings. This cannot be undone.") },
+                confirmButton = {
+                    Button(onClick = {
+                        tileStore.remove(tile.privateId)
+                        tiles = tileStore.tiles()
+                        removingTile = null
+                    }) {
+                        Text("Remove")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { removingTile = null }) {
                         Text("Cancel")
                     }
                 }
