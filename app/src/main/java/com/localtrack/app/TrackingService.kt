@@ -59,6 +59,10 @@ import kotlin.math.sqrt
  *       PERMANENT notification is the static "Location + Tile scan running" one.
  *     - Phone -> Tile: [ringTile] sends a TDG ring command to a specific tag.
  *     Tiles without an auth key still show up as presence-only via the scan callback.
+ *
+ *  Battery tuning (12-30a / M6): BALANCED GPS priority with a 10-minute request
+ *  interval, and idle authenticated GATT sessions are dropped after 10 minutes of
+ *  no button press (they reconnect on the next advertisement).
  */
 class TrackingService : LifecycleService() {
 
@@ -67,7 +71,10 @@ class TrackingService : LifecycleService() {
         private const val NOTIFICATION_ID = 1
         private const val MIN_MOVE_METERS = 20f
         private const val MIN_INTERVAL_MS = 10 * 60 * 1000L // 10 minutes
-        const val UPDATES_INTERVAL_MS = 60_000L // request GPS every minute; dedupe on write
+        // 12-30a (M6 battery tuning): BALANCED priority + a 10-minute request
+        // interval instead of HIGH_ACCURACY/60 s. Storage is last-point-only with
+        // dedupe anyway, so the only cost is a slightly staler "Last fix" dot.
+        const val UPDATES_INTERVAL_MS = 600_000L // 10 minutes
         const val TAG = "TrackingService"
         const val ACTION_STOP = "com.localtrack.app.STOP"
 
@@ -94,6 +101,11 @@ class TrackingService : LifecycleService() {
         // environment always produces some ads, so silence = delivery died.
         private const val WATCHDOG_INTERVAL_MS = 60_000L
         private const val SCAN_SILENT_REBUILD_MS = 300_000L // 5 min
+
+        // 12-30a (M6 battery tuning): an authenticated session with no click for
+        // this long is torn down to save tile battery. The next ad reopens it via
+        // the normal backoff path; a press during reconnect queues via pendingRing.
+        private const val IDLE_SESSION_DROP_MS = 600_000L // 10 min
 
         const val ACTION_RING = "com.localtrack.app.TILE_SCAN_RING"
         const val ACTION_STOP_RING = "com.localtrack.app.TILE_STOP_RING"
@@ -146,6 +158,7 @@ class TrackingService : LifecycleService() {
     private val pendingRing = mutableSetOf<String>() // privateIds awaiting Authenticated -> TDG send
     private val connecting = mutableSetOf<String>() // privateIds with a GATT client mid-handshake
     private val liveSessions = mutableSetOf<String>() // privateIds that finished AUTHENTICATE
+    private val lastSessionActivity = mutableMapOf<String, Long>() // privateId -> epoch ms (idle-drop check)
     private val lastConnectAttempt = mutableMapOf<String, Long>() // privateId -> epoch ms (backoff)
     private val ringStatus = mutableMapOf<String, String>() // privateId -> human-readable status for the UI
     private var ringingTile: String? = null
@@ -313,8 +326,9 @@ class TrackingService : LifecycleService() {
         val client = fusedClient ?: LocationServices.getFusedLocationProviderClient(this)
             .also { fusedClient = it }
 
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, UPDATES_INTERVAL_MS)
-            .setMinUpdateIntervalMillis(UPDATES_INTERVAL_MS / 2)
+        // BALANCED lets the fused provider lean on network/cell-assisted fixes
+        // instead of keeping the GNSS chip hot (M6 battery tuning).
+        val request = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, UPDATES_INTERVAL_MS)
             .build()
 
         client.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
@@ -372,7 +386,26 @@ class TrackingService : LifecycleService() {
                 scanner = null
                 ensureScanning()
             }
+            dropIdleSessions()
             handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    /**
+     * M6 battery tuning: tear down authenticated sessions that haven't seen a click
+     * for IDLE_SESSION_DROP_MS. Held GATT connections drain the TILE's battery and
+     * pause its FEED advertising; dropping them costs only a few seconds of
+     * reconnect latency on the next press (pendingRing queues rings mid-handshake).
+     */
+    private fun dropIdleSessions() {
+        val now = System.currentTimeMillis()
+        for (privateId in liveSessions.toList()) {
+            val idleFor = now - (lastSessionActivity[privateId] ?: now)
+            if (idleFor >= IDLE_SESSION_DROP_MS) {
+                val tile = tiles.tiles().firstOrNull { it.privateId == privateId } ?: continue
+                clients[privateId]?.stop()
+                dropSession(tile, "idle ${idleFor / 60000} min — session dropped to save battery (reconnects on next press)")
+            }
         }
     }
 
@@ -416,6 +449,7 @@ class TrackingService : LifecycleService() {
         clients.clear()
         connecting.clear()
         liveSessions.clear()
+        lastSessionActivity.clear()
         pendingRing.clear()
         lastConnectAttempt.clear()
     }
@@ -517,6 +551,7 @@ class TrackingService : LifecycleService() {
                 lastSeen[tile.privateId] = System.currentTimeMillis()
                 connecting.remove(tile.privateId)
                 liveSessions += tile.privateId
+                lastSessionActivity[tile.privateId] = System.currentTimeMillis()
                 if (pendingRing.remove(tile.privateId)) {
                     ringStatus[tile.name] = "authenticated — sending ring command"
                     RingLog.add("Authenticated for ${tile.name} → sending ring(5)")
@@ -528,6 +563,7 @@ class TrackingService : LifecycleService() {
             }
             is TileGattClient.Event.TdtClick -> handler.post {
                 lastSeen[tile.privateId] = System.currentTimeMillis() // proof of life while connected
+                lastSessionActivity[tile.privateId] = System.currentTimeMillis()
                 RingLog.add("TdtClick(${event.double}) from ${tile.name} → RING!")
                 startRing(tile.name) // single or double click both ring
             }
