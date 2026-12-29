@@ -10,15 +10,16 @@ interface LocationPointDao {
     @Insert
     suspend fun insert(point: LocationPoint)
 
-    @Query("SELECT * FROM location_points ORDER BY timestamp ASC")
-    fun observeAll(): Flow<List<LocationPoint>>
+    /** Keep only the newest point — no history is retained. */
+    @Query(
+        "DELETE FROM location_points WHERE id != " +
+            "(SELECT id FROM location_points ORDER BY timestamp DESC LIMIT 1)"
+    )
+    suspend fun pruneExceptLatest()
 
-    @Query("SELECT latitude, longitude FROM location_points ORDER BY timestamp DESC LIMIT 1")
-    suspend fun lastPoint(): LastPoint?
+    @Query("SELECT * FROM location_points ORDER BY timestamp DESC LIMIT 1")
+    fun observeLatest(): Flow<LocationPoint?>
 
-    @Query("SELECT * FROM location_points WHERE timestamp BETWEEN :start AND :end ORDER BY timestamp ASC")
-    suspend fun pointsBetween(start: Long, end: Long): List<LocationPoint>
+    @Query("DELETE FROM location_points")
+    suspend fun deleteAll()
 }
-
-/** Projection of just the coordinates of the most recent point. */
-data class LastPoint(val latitude: Double, val longitude: Double)

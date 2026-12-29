@@ -15,6 +15,8 @@ rings in both directions — phone → tile and tile button → phone.
   from advertisements, no static address needed.
 - **Tile button → phone ring** — subscribes to the tile's TDT characteristic; a press
   rings the phone until you hit **Stop** on the notification (no auto-timeout).
+- **Last-known position only** — the map shows a single dot for your current location;
+  historical points are never kept, so there's no track to leak.
 - **Always-on, boot-surviving** — foreground service started at boot; requires
   "Allow all the time" location permission so scanning keeps working after reboots.
 
@@ -38,7 +40,7 @@ marker is shown on the in-app Diagnostics screen.
 ## Permissions
 
 - **Location (all the time)** — BLE scanning on modern Android; required for the
-  boot-time chain to work.
+  boot-time chain to work. Only the latest fix is stored, as a single point.
 - **Nearby devices / Bluetooth** — scanning and GATT.
 - **Foreground service** — keeps detection alive; promoted with retry logic.
 - **Internet** — present but currently unused (all processing is local).

@@ -26,11 +26,20 @@ class Prefs private constructor(context: Context) {
         get() = sp.getBoolean(KEY_BG_LOC_PROMPTED, false)
         set(value) = sp.edit().putBoolean(KEY_BG_LOC_PROMPTED, value).apply()
 
+    /**
+     * True once the one-time cleanup of historical GPS points has run. Early builds
+     * stored every fix forever; from 12-29w only the last known position is kept.
+     */
+    var locationHistoryWiped: Boolean
+        get() = sp.getBoolean(KEY_LOCATION_HISTORY_WIPED, false)
+        set(value) = sp.edit().putBoolean(KEY_LOCATION_HISTORY_WIPED, value).apply()
+
     companion object {
         private const val NAME = "localtrack_prefs"
         private const val KEY_TRACKING_ENABLED = "tracking_enabled"
         private const val KEY_PROMOTE_RETRIES = "promote_retries"
         private const val KEY_BG_LOC_PROMPTED = "bg_loc_prompted"
+        private const val KEY_LOCATION_HISTORY_WIPED = "location_history_wiped"
 
         @Volatile private var instance: Prefs? = null
 

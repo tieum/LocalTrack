@@ -4,25 +4,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import com.localtrack.app.data.LocationPoint
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
-import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.Marker
 
 /**
- * OSMDroid map showing the track for a set of points: polyline + start/end markers,
- * auto-zoomed to fit. No API key needed (uses OpenStreetMap tiles).
+ * OSMDroid map showing the last known position as a single red dot, centered.
+ * No API key needed (uses OpenStreetMap tiles). Historical tracks are not kept.
  */
 @Composable
-fun TrackMap(points: List<LocationPoint>, modifier: Modifier = Modifier) {
+fun TrackMap(point: LocationPoint?, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val lineColor = ContextCompat.getColor(context, android.R.color.holo_blue_dark)
 
     val mapView = remember {
         MapView(context).apply {
@@ -35,47 +31,21 @@ fun TrackMap(points: List<LocationPoint>, modifier: Modifier = Modifier) {
 
     AndroidView(factory = { mapView }, modifier = modifier)
 
-    LaunchedEffect(points, mapView) {
+    LaunchedEffect(point, mapView) {
         mapView.overlays.clear()
-        if (points.isEmpty()) return@LaunchedEffect
-
-        val coords = points.map { GeoPoint(it.latitude, it.longitude) }
-
-        val line = Polyline(mapView).apply {
-            setPoints(coords)
-            color = lineColor
-            width = 10f
-            outlinePaint.strokeCap = android.graphics.Paint.Cap.ROUND
-        }
-        mapView.overlays.add(line)
-
-        // Start (green) and end (red) markers, if there's more than one point.
-        // Explicit small dot icons instead of osmdroid's default pin, which renders
-        // as a big blue-ish square at low resolution.
-        if (coords.size > 1) {
+        if (point != null) {
+            val pos = GeoPoint(point.latitude, point.longitude)
+            // Explicit small dot icon instead of osmdroid's default pin, which renders
+            // as a big blue-ish square at low resolution.
             mapView.overlays.add(
                 Marker(mapView).apply {
-                    position = coords.first()
-                    title = "Start"
-                    icon = dotIcon(context, android.graphics.Color.argb(255, 46, 160, 67))
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                }
-            )
-            mapView.overlays.add(
-                Marker(mapView).apply {
-                    position = coords.last()
-                    title = "End"
+                    position = pos
+                    title = "Last known position"
                     icon = dotIcon(context, android.graphics.Color.argb(255, 207, 34, 46))
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
                 }
             )
-        }
-
-        if (coords.size > 1) {
-            val bounds = org.osmdroid.util.BoundingBox.fromGeoPoints(coords)
-            mapView.zoomToBoundingBox(bounds, true, 300)
-        } else {
-            mapView.controller.setCenter(coords.first())
+            mapView.controller.setCenter(pos)
         }
         mapView.invalidate()
     }

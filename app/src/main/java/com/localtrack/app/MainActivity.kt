@@ -69,7 +69,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.osmdroid.config.Configuration
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -170,7 +169,7 @@ object RingLog {
 }
 
 /** Build marker so one screenshot tells us which build is installed. */
-const val BUILD_MARKER = "12-29v"
+const val BUILD_MARKER = "12-29w"
 
 class MainActivity : ComponentActivity() {
 
@@ -366,8 +365,8 @@ class MainActivity : ComponentActivity() {
         // Drives auto-resume after reboot/update; shown separately from "running".
         var armed by remember { mutableStateOf(prefs.trackingEnabled) }
         var batteryOptimizedOut by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
-        var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-        var dayPoints by remember { mutableStateOf<List<LocationPoint>>(emptyList()) }
+        // Only the last known position is kept — no history, no track.
+        var latestPoint by remember { mutableStateOf<LocationPoint?>(null) }
 
         // Diagnostics state, refreshed alongside the presence poll below.
         var scanStatus by remember { mutableStateOf(TileScanner.scanStatusText()) }
@@ -397,13 +396,9 @@ class MainActivity : ComponentActivity() {
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
 
-        // Reload the track whenever the selected day changes; also refresh while
-        // tracking so today's view stays live.
-        LaunchedEffect(selectedDate, tracking) {
-            val zone = ZoneId.systemDefault()
-            val start = selectedDate.atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = selectedDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
-            dayPoints = repository.pointsBetween(start, end)
+        // Live-update the map as new fixes arrive.
+        LaunchedEffect(Unit) {
+            repository.latest.collect { latestPoint = it }
         }
 
         // Tile registration + live presence polling.
@@ -528,31 +523,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Date navigation
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(onClick = { selectedDate = selectedDate.minusDays(1) }) {
-                    Text("◀")
-                }
-                Text(
-                    selectedDate.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy")),
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.weight(1f),
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                )
-                if (selectedDate != LocalDate.now()) {
-                    TextButton(onClick = { selectedDate = LocalDate.now() }) { Text("Today") }
-                }
-                TextButton(
-                    onClick = { selectedDate = selectedDate.plusDays(1) },
-                    enabled = selectedDate.isBefore(LocalDate.now())
-                ) {
-                    Text("▶")
-                }
-            }
-
             // Fixed height (not weight): weights don't work inside a scrollable column.
             // Card clips its contents to the rounded bounds, so the native MapView can
             // never draw over neighbouring UI (e.g. the Start button above).
@@ -562,7 +532,7 @@ class MainActivity : ComponentActivity() {
                     .height(280.dp)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                TrackMap(points = dayPoints, modifier = Modifier.fillMaxSize())
+                TrackMap(point = latestPoint, modifier = Modifier.fillMaxSize())
             }
 
             // --- Tile trackers ---
@@ -877,7 +847,11 @@ class MainActivity : ComponentActivity() {
             }
 
             Text(
-                "${dayPoints.size} points on this day",
+                latestPoint?.let {
+                    "Last fix: " + DateTimeFormatter.ofPattern("HH:mm").format(
+                        Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault())
+                    )
+                } ?: "No location fix yet",
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )
