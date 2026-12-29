@@ -1,0 +1,19 @@
+# Gradle / Android build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Device diagnostics log — contains real tile IDs and session data, never commit
+device-log.txt
+
+# Dev APK/log server (kept local only)
+server.py
+# Gradle wrapper jar (binary; regenerate with 'gradle wrapper')
+gradle/wrapper/gradle-wrapper.jar
