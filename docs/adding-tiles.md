@@ -62,6 +62,29 @@ makes the phone ring). When set, the app subscribes to the tile's TDT characteri
 during the GATT session and reacts to button-press events. You can add it later via the
 tile's **Edit** dialog; blank fields keep old values.
 
+## Bulk-fetch keys from the Tile cloud
+
+If you have several tiles, `tools/fetch_tile_keys.py` logs in to the Tile cloud
+and prints every tile's **name, Tile UUID and auth key** in a table ready to
+paste into the Add form:
+
+```
+pip install pytile
+python tools/fetch_tile_keys.py        # prompts for email/password
+# or: TILE_EMAIL=you@example.com TILE_PASSWORD=... python tools/fetch_tile_keys.py
+```
+
+Notes:
+
+- Uses the **unofficial** Tile cloud API via [pytile](https://github.com/bachya/pytile);
+  it may break without notice and is not affiliated with Tile/Life360.
+- Credentials go only to `production.tile-api.com` and are never stored or printed.
+- Labels/Pods are skipped (the cloud returns no details for them; LocalTrack
+  treats them as detect-only anyway).
+- **The output contains real auth keys — treat it like a password.** Don't paste
+  it into chats, issues, or screenshots.
+- Expected TDT is *not* available from the cloud; add it later via the Edit dialog.
+
 ## What each combination gives you
 
 | You entered | Result |
