@@ -169,7 +169,7 @@ object RingLog {
 }
 
 /** Build marker so one screenshot tells us which build is installed. */
-const val BUILD_MARKER = "12-29w"
+const val BUILD_MARKER = "12-29x"
 
 class MainActivity : ComponentActivity() {
 
@@ -386,6 +386,11 @@ class MainActivity : ComponentActivity() {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     // Revive the service if One UI killed it while we were away.
                     autoStartIfNeeded()
+                    // 12-29x: force a fresh BLE scan even when TrackingService is still
+                    // alive — presence broke after backgrounding because the scan died
+                    // silently under a surviving scanner object; Stop→Start fixed it,
+                    // so just do that piece. Only while armed, never resurrect a Stop.
+                    if (prefs.trackingEnabled) TileScanService.refreshScan(this@MainActivity)
                     tracking = TrackingService.isRunning
                     armed = prefs.trackingEnabled
                     batteryOptimizedOut = isIgnoringBatteryOptimizations()

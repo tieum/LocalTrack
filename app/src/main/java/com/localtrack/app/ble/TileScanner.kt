@@ -32,10 +32,23 @@ class TileScanner(
     private var candidates: Map<RegisteredTile, Map<String, Int>>? = null
     private var cachedTiles: List<RegisteredTile> = emptyList()
 
+    /**
+     * Epoch ms of the last scan result from ANY advertiser (matched or not), stamped
+     * at start(). The service's watchdog uses this to tell "scan silently died" apart
+     * from "no Tile tags around": a live BLE environment always delivers some results.
+     */
+    @Volatile
+    var lastResultAt: Long = 0L
+        private set
+
     private val callback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) = handle(result)
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            lastResultAt = System.currentTimeMillis()
+            handle(result)
+        }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            if (results.isNotEmpty()) lastResultAt = System.currentTimeMillis()
             results.forEach { handle(it) }
         }
 
@@ -56,14 +69,18 @@ class TileScanner(
             // No hardware ScanFilters on purpose: some BLE stacks match the UUID in
             // hardware but deliver results with a stripped (null) scan record, so we
             // never see the service-data bytes. Unfiltered scan + software filter below.
+            // 12-29x: BALANCED instead of LOW_LATENCY — cuts the BLE radio duty cycle
+            // hard (real battery win) at the cost of a few seconds' lag on presence
+            // changes; Tile advertises every ~2 s so detection stays comfortable.
             scanner.startScan(
                 emptyList(),
                 ScanSettings.Builder()
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                     .build(),
                 callback
             )
-            noteScanStatus("started — unfiltered scan, FEED/FEEC filtered in software")
+            lastResultAt = System.currentTimeMillis()
+            noteScanStatus("started — unfiltered BALANCED scan, FEED/FEEC filtered in software")
         }.onFailure {
             Log.w(TAG, "startScan failed", it)
             noteScanStatus("startScan threw: ${it.javaClass.simpleName}: ${it.message}")

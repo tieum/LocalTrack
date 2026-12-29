@@ -105,10 +105,48 @@ class TileScanService : Service() {
                 ensureScanning()
                 intent.getStringExtra(EXTRA_PRIVATE_ID)?.let { ringTileById(it) }
             }
+            // 12-29x: sent by MainActivity on every ON_RESUME (while armed). Tears the
+            // scanner down and rebuilds it, which heals both failure modes behind the
+            // "tiles show Away until Stop→Start" bug: One UI killing this service while
+            // the app was closed (fresh instance → fresh scan) and the OS silently
+            // stopping scan delivery under a still-alive scanner object.
+            ACTION_REFRESH_SCAN -> {
+                scanner?.stop()
+                scanner = null
+                ensureScanning()
+            }
             // ACTION_START, or a plain intent from TrackingService / the system: just scan.
             else -> ensureScanning()
         }
+        startWatchdog()
         return START_STICKY
+    }
+
+    // --- 12-29x scan watchdog ---
+    // Periodic self-heal for when the app is NOT being opened: if the scanner object
+    // vanished (BT toggled off/on, failed start) or has delivered zero results for
+    // SCAN_SILENT_REBUILD_MS while the service is supposed to be scanning, rebuild it.
+    // The check itself is two field reads on an already-alive process — no wake locks.
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val s = scanner
+            if (s == null) {
+                RingLog.add("watchdog: scanner missing — restarting scan")
+                ensureScanning() // stopSelf()s itself if Bluetooth is off
+            } else if (System.currentTimeMillis() - s.lastResultAt > SCAN_SILENT_REBUILD_MS) {
+                RingLog.add("watchdog: no scan results for ${SCAN_SILENT_REBUILD_MS / 60000} min — rebuilding scanner")
+                s.stop()
+                scanner = null
+                ensureScanning()
+            }
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private fun startWatchdog() {
+        handler.removeCallbacks(watchdog)
+        handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
     }
 
     /** Starts BLE scanning if Bluetooth is on and we're not already scanning. */
@@ -140,6 +178,7 @@ class TileScanService : Service() {
 
     override fun onDestroy() {
         instance = null
+        handler.removeCallbacks(watchdog) // 12-29x
         stopRing()
         runCatching { unregisterReceiver(stopReceiver) }
         stopEverything()
@@ -446,15 +485,29 @@ class TileScanService : Service() {
         private const val CONNECT_TIMEOUT_MS = 25_000L
         private const val RECONNECT_BACKOFF_MS = 60_000L // min gap between auto-connect attempts per tile
 
+        // 12-29x scan watchdog: check every minute; rebuild the scanner if it has
+        // delivered zero results (from any advertiser) for this long. A live BLE
+        // environment always produces some ads, so silence = delivery died.
+        private const val WATCHDOG_INTERVAL_MS = 60_000L
+        private const val SCAN_SILENT_REBUILD_MS = 300_000L // 5 min
+
         const val ACTION_START = "com.localtrack.app.TILE_SCAN_START"
         const val ACTION_STOP = "com.localtrack.app.TILE_SCAN_STOP"
         const val ACTION_RING = "com.localtrack.app.TILE_SCAN_RING"
         const val ACTION_STOP_RING = "com.localtrack.app.TILE_STOP_RING"
+        const val ACTION_REFRESH_SCAN = "com.localtrack.app.TILE_SCAN_REFRESH"
         const val EXTRA_PRIVATE_ID = "private_id"
 
         fun start(context: Context) {
             context.startForegroundService(
                 Intent(context, TileScanService::class.java).setAction(ACTION_START)
+            )
+        }
+
+        /** 12-29x: force a fresh scanner; sent by MainActivity on ON_RESUME while armed. */
+        fun refreshScan(context: Context) {
+            context.startForegroundService(
+                Intent(context, TileScanService::class.java).setAction(ACTION_REFRESH_SCAN)
             )
         }
 
