@@ -4,6 +4,8 @@ Local-only presence tracking and two-way ringing for Tile BLE trackers. No cloud
 accounts: the app scans for your own tiles on the phone, records presence locally, and
 rings in both directions — phone → tile and tile button → phone.
 
+<img src="docs/screenshot.png" alt="LocalTrack main screen" width="360">
+
 ## Features
 
 - **Presence detection** — matches advertisements against registered tiles, including
