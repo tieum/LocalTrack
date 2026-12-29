@@ -45,11 +45,6 @@
             android:exported="false"
             android:foregroundServiceType="location" />
 
-        <service
-            android:name=".TileScanService"
-            android:exported="false"
-            android:foregroundServiceType="location" />
-
         <receiver
             android:name=".BootReceiver"
             android:exported="true">

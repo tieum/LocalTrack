@@ -1,21 +1,28 @@
 package com.localtrack.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
+import android.media.AudioAttributes
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.location.LocationCallback
@@ -23,8 +30,11 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import com.localtrack.app.ble.TileGattClient
+import com.localtrack.app.ble.TileScanner
 import com.localtrack.app.data.LocationPoint
 import com.localtrack.app.data.LocationRepository
+import com.localtrack.app.data.TileStore
 import kotlinx.coroutines.launch
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -32,10 +42,23 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Foreground service that continuously tracks location and persists points to Room.
+ * The app's single foreground service (12-29y: merged with the old TileScanService
+ * so only ONE permanent notification remains). It does two jobs:
  *
- * Stationary dedupe: a fix is only written when the phone moved more than
- * MIN_MOVE_METERS since the last recorded point, or MIN_INTERVAL_MS elapsed.
+ *  1. Location tracking — continuously records fixes to Room, deduped when
+ *     stationary (a fix is written only after MIN_MOVE_METERS of movement or
+ *     MIN_INTERVAL_MS since the last recorded point).
+ *  2. Tile BLE scanning + ringing — keeps an authenticated GATT session with
+ *     every registered Tile that has an auth key in range:
+ *     - Auto-session: any ad from a key-having tile opens a session automatically
+ *       (60 s backoff between retries), so a tile button press rings the phone
+ *       without any prior tap in the app.
+ *     - Tile -> phone: a button press (TDT click) makes the phone ring (alarm
+ *       stream + vibration + heads-up notification with a Stop action). The ring
+ *       notification is transient — it disappears when the ring stops; the only
+ *       PERMANENT notification is the static "Location + Tile scan running" one.
+ *     - Phone -> Tile: [ringTile] sends a TDG ring command to a specific tag.
+ *     Tiles without an auth key still show up as presence-only via the scan callback.
  */
 class TrackingService : LifecycleService() {
 
@@ -56,8 +79,51 @@ class TrackingService : LifecycleService() {
         // → alarm loop could outlive MAX_PROMOTE_RETRIES across restarts.
         private const val MAX_PROMOTE_RETRIES = 3
         private const val PROMOTE_RETRY_DELAY_MS = 5_000L
+
+        @Volatile private var instance: TrackingService? = null
+
+        // --- BLE / ring constants (moved in from TileScanService, 12-29y) ---
+        private const val CH_RING = "tile_ring"
+        private const val RING_NOTIFICATION_ID = 43
+        private const val RING_REPEAT_MS = 3000L
+        private const val CONNECT_TIMEOUT_MS = 25_000L
+        private const val RECONNECT_BACKOFF_MS = 60_000L // min gap between auto-connect attempts per tile
+
+        // Scan watchdog: check every minute; rebuild the scanner if it has
+        // delivered zero results (from any advertiser) for this long. A live BLE
+        // environment always produces some ads, so silence = delivery died.
+        private const val WATCHDOG_INTERVAL_MS = 60_000L
+        private const val SCAN_SILENT_REBUILD_MS = 300_000L // 5 min
+
+        const val ACTION_RING = "com.localtrack.app.TILE_SCAN_RING"
+        const val ACTION_STOP_RING = "com.localtrack.app.TILE_STOP_RING"
+        const val ACTION_REFRESH_SCAN = "com.localtrack.app.TILE_SCAN_REFRESH"
+        private const val EXTRA_PRIVATE_ID = "private_id"
+
+        /** Force a fresh scanner; sent by MainActivity on ON_RESUME while armed. */
+        fun refreshScan(context: Context) {
+            context.startForegroundService(
+                Intent(context, TrackingService::class.java).setAction(ACTION_REFRESH_SCAN)
+            )
+        }
+
+        /** Ask the running service to ring the tile with this privateId. */
+        fun ringTile(context: Context, privateId: String) {
+            context.startForegroundService(
+                Intent(context, TrackingService::class.java)
+                    .setAction(ACTION_RING)
+                    .putExtra(EXTRA_PRIVATE_ID, privateId)
+            )
+        }
+
+        /** privateId -> last-seen epoch ms, polled by the UI for presence dots. */
+        fun snapshot(): Map<String, Long> = instance?.lastSeen?.toMap() ?: emptyMap()
+
+        /** Tile name -> ring-attempt status string, polled by the UI for feedback. */
+        fun ringStatusSnapshot(): Map<String, String> = instance?.ringStatus?.toMap() ?: emptyMap()
     }
 
+    // --- location state ---
     private lateinit var repository: LocationRepository
     private var fusedClient: com.google.android.gms.location.FusedLocationProviderClient? = null
     private var lastLat: Double? = null
@@ -70,11 +136,29 @@ class TrackingService : LifecycleService() {
         }
     }
 
+    // --- BLE / ring state (moved in from TileScanService, 12-29y) ---
+    private val tiles by lazy { TileStore.get(this) }
+    private val clients = mutableMapOf<String, TileGattClient>() // privateId -> client
+    private var scanner: TileScanner? = null
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val lastSeen = mutableMapOf<String, Long>() // privateId -> epoch ms
+    private val pendingRing = mutableSetOf<String>() // privateIds awaiting Authenticated -> TDG send
+    private val connecting = mutableSetOf<String>() // privateIds with a GATT client mid-handshake
+    private val liveSessions = mutableSetOf<String>() // privateIds that finished AUTHENTICATE
+    private val lastConnectAttempt = mutableMapOf<String, Long>() // privateId -> epoch ms (backoff)
+    private val ringStatus = mutableMapOf<String, String>() // privateId -> human-readable status for the UI
+    private var ringingTile: String? = null
+    private var ringtone: Ringtone? = null
+    private val notifManager by lazy { getSystemService(NotificationManager::class.java) }
+
     override fun onCreate() {
         super.onCreate()
+        instance = this
         RingLog.init(this) // persist log lines even when started without the UI
         repository = LocationRepository.get(this)
-        createChannel()
+        createChannel(CHANNEL_ID, getString(R.string.tracking_channel_name), NotificationManager.IMPORTANCE_LOW)
+        createChannel(CH_RING, "Tile button ring", NotificationManager.IMPORTANCE_HIGH)
         val prefs = Prefs.get(this)
         RingLog.add("service: TrackingService created (retries so far: ${prefs.promoteRetries})")
         try {
@@ -138,26 +222,57 @@ class TrackingService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        if (intent?.action == ACTION_STOP) {
-            Prefs.get(this).trackingEnabled = false
-            stopService(Intent(this, TileScanService::class.java))
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                Prefs.get(this).trackingEnabled = false
+                stopRing()
+                stopEverything()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            // The ring notification's Stop action arrives here as an explicit-component
+            // service intent. The service is guaranteed alive while ringing, and a
+            // notification-tap PendingIntent is exempt from background-start limits.
+            ACTION_STOP_RING -> {
+                RingLog.add("stop action received (service)")
+                stopRing()
+            }
+            ACTION_RING -> {
+                ensureScanning()
+                intent.getStringExtra(EXTRA_PRIVATE_ID)?.let { ringTileById(it) }
+            }
+            // Sent by MainActivity on every ON_RESUME (while armed). Tears the scanner
+            // down and rebuilds it, which heals both failure modes behind the "tiles
+            // show Away until Stop→Start" bug: One UI killing the process while the app
+            // was closed (fresh instance → fresh scan) and the OS silently stopping scan
+            // delivery under a still-alive scanner object.
+            ACTION_REFRESH_SCAN -> {
+                scanner?.stop()
+                scanner = null
+                ensureScanning()
+            }
+            // Plain start intent (Start button, BootReceiver, system restart): track + scan.
+            else -> {
+                Prefs.get(this).trackingEnabled = true
+                startLocationUpdates()
+                ensureScanning()
+            }
         }
-        // Persist intent so BootReceiver can restore tracking after a reboot.
-        Prefs.get(this).trackingEnabled = true
-        startLocationUpdates()
-        androidx.core.content.ContextCompat.startForegroundService(
-            this, Intent(this, TileScanService::class.java)
-        )
+        startWatchdog()
         return START_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        instance = null
+        handler.removeCallbacks(watchdog)
+        stopRing()
+        stopEverything()
         fusedClient?.removeLocationUpdates(locationCallback)
         super.onDestroy()
     }
+
+    // --- foreground notification (single, static text) ---
 
     private fun startForegroundCompat() {
         val stopIntent = PendingIntent.getService(
@@ -167,6 +282,8 @@ class TrackingService : LifecycleService() {
         )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
+            // Static text — deliberately NOT live-updating (12-29y): one calm line
+            // that says the service does both jobs, nothing flickers.
             .setContentText(getString(R.string.tracking_notification_text))
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .setOngoing(true)
@@ -182,6 +299,8 @@ class TrackingService : LifecycleService() {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
+
+    // --- location tracking ---
 
     private fun startLocationUpdates() {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
@@ -224,16 +343,6 @@ class TrackingService : LifecycleService() {
         }
     }
 
-    private fun createChannel() {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.tracking_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        )
-        manager.createNotificationChannel(channel)
-    }
-
     private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
         // Equirectangular approximation — fine for the <1 km distances we care about.
         val r = 6_371_000.0
@@ -245,4 +354,312 @@ class TrackingService : LifecycleService() {
         return (r * 2 * atan2(sqrt(a), sqrt(1 - a))).toFloat()
     }
 
+    // --- BLE scanning (moved in from TileScanService, 12-29y) ---
+
+    // Periodic self-heal for when the app is NOT being opened: if the scanner object
+    // vanished (BT toggled off/on, failed start) or has delivered zero results for
+    // SCAN_SILENT_REBUILD_MS while the service is supposed to be scanning, rebuild it.
+    // The check itself is two field reads on an already-alive process — no wake locks.
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val s = scanner
+            if (s == null) {
+                RingLog.add("watchdog: scanner missing — restarting scan")
+                ensureScanning() // logs and gives up quietly if Bluetooth is off
+            } else if (System.currentTimeMillis() - s.lastResultAt > SCAN_SILENT_REBUILD_MS) {
+                RingLog.add("watchdog: no scan results for ${SCAN_SILENT_REBUILD_MS / 60000} min — rebuilding scanner")
+                s.stop()
+                scanner = null
+                ensureScanning()
+            }
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private fun startWatchdog() {
+        handler.removeCallbacks(watchdog)
+        handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
+    }
+
+    /** Starts BLE scanning if Bluetooth is on and we're not already scanning. */
+    private fun ensureScanning() {
+        if (scanner != null) return
+        val adapter = (getSystemService(BluetoothManager::class.java))?.adapter
+        @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT granted by caller flow
+        if (adapter == null || !adapter.isEnabled) {
+            // Unlike the old standalone TileScanService, do NOT stopSelf() here:
+            // location tracking must keep running even with Bluetooth off. The
+            // watchdog retries every minute, so scanning resumes when BT returns.
+            RingLog.add("scan skipped: Bluetooth is off")
+            return
+        }
+        scanner = TileScanner(this) { privateId, mac, rssi ->
+            lastSeen[privateId] = System.currentTimeMillis()
+            // Learn the connect address for tiles we can ring (privateId != MAC).
+            val tile = tiles.tiles().firstOrNull { it.privateId == privateId }
+            if (tile != null && !tile.authKey.isNullOrBlank()) {
+                if (tile.mac != mac) {
+                    Log.d(TAG, "learned MAC $mac for ${tile.name}")
+                    tiles.setMac(privateId, mac)
+                }
+                // Auto-session: any ad from a key-having tile without a live session
+                // starts the handshake, so a button press rings the phone with no tap.
+                handler.post { maybeAutoConnect(tile.privateId) }
+            }
+        }.apply { start() }
+    }
+
+    private fun stopEverything() {
+        scanner?.stop()
+        scanner = null
+        clients.values.forEach { it.stop() }
+        clients.clear()
+        connecting.clear()
+        liveSessions.clear()
+        pendingRing.clear()
+        lastConnectAttempt.clear()
+    }
+
+    /** Auto-connect path: called on every ad from a key-having tile (main thread). */
+    private fun maybeAutoConnect(privateId: String) {
+        if (clients.containsKey(privateId) || connecting.contains(privateId)) return
+        val last = lastConnectAttempt[privateId] ?: 0L
+        if (System.currentTimeMillis() - last < RECONNECT_BACKOFF_MS) return // cooling down after a drop
+        // Stamp the attempt even if validation below fails, so bad-key/no-MAC tiles
+        // don't retry (and log) on every single advertisement.
+        lastConnectAttempt[privateId] = System.currentTimeMillis()
+        val tile = tiles.tiles().firstOrNull { it.privateId == privateId } ?: return
+        ensureSession(tile)
+    }
+
+    /**
+     * Opens (or reuses) an authenticated GATT session for [tile]. Returns false only when
+     * the tile can't be connected to yet (no MAC / bad key). When [ringWhenReady] is set,
+     * a TDG ring command goes out as soon as AUTHENTICATE completes.
+     */
+    private fun ensureSession(tile: com.localtrack.app.data.RegisteredTile, ringWhenReady: Boolean = false): Boolean {
+        if (clients.containsKey(tile.privateId) || connecting.contains(tile.privateId)) return true
+        val mac = tile.mac
+        if (mac.isNullOrBlank()) {
+            Log.w(TAG, "no MAC known for ${tile.name} yet — bring it in range so the scan can learn it")
+            ringStatus[tile.name] = "no MAC learned yet — keep scanning until an ad arrives"
+            return false
+        }
+        @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT granted by caller flow
+        val device = (getSystemService(BluetoothManager::class.java))?.adapter
+            ?.getRemoteDevice(mac) ?: run {
+                Log.w(TAG, "cannot resolve BLE device for $mac")
+                ringStatus[tile.name] = "bad MAC '$mac'"
+                return false
+            }
+        val key = decodeSecret(tile.authKey!!) ?: run {
+            Log.w(TAG, "${tile.name}: auth key is neither valid hex nor base64")
+            ringStatus[tile.name] = "auth key invalid"
+            return false
+        }
+        val expectedTdt = tile.expectedTdt?.let { decodeSecret(it) }
+
+        handler.post {
+            if (clients.containsKey(tile.privateId) || connecting.contains(tile.privateId)) return@post
+            ringStatus[tile.name] = "connecting to $mac…"
+            lastConnectAttempt[tile.privateId] = System.currentTimeMillis()
+            connecting += tile.privateId
+            RingLog.add("session: ${tile.name} → connecting to $mac…")
+            if (ringWhenReady) pendingRing += tile.privateId
+            clients[tile.privateId] = TileGattClient(
+                this, device, key, expectedTdt
+            ) { event -> handleEvent(tile, event) }.apply { start() }
+            // connectGatt can hang forever (no status callback on some stacks); give up visibly.
+            handler.postDelayed({
+                if (connecting.remove(tile.privateId)) {
+                    pendingRing.remove(tile.privateId)
+                    clients.remove(tile.privateId)?.stop()
+                    ringStatus[tile.name] = "timed out connecting to $mac"
+                    RingLog.add("connect timeout: ${tile.name} — retry in ${RECONNECT_BACKOFF_MS / 1000}s")
+                }
+            }, CONNECT_TIMEOUT_MS)
+        }
+        return true
+    }
+
+    /** Manual "Ring" button: ring the tile with [privateId], connecting first if needed. */
+    private fun ringTileById(privateId: String) {
+        val tile = tiles.tiles().firstOrNull { it.privateId.equals(privateId, ignoreCase = true) }
+        if (tile == null || tile.authKey.isNullOrBlank()) {
+            Log.w(TAG, "ring requested for unknown/keyless tile $privateId")
+            return
+        }
+        ringStatus[tile.name] = "requested"
+        if (liveSessions.contains(tile.privateId)) {
+            // Session already authenticated — fire the ring command immediately.
+            ringStatus[tile.name] = "ring sent"
+            RingLog.add("manual ring: ${tile.name} → ring(5) on live session")
+            clients[tile.privateId]?.ring(5)
+            return
+        }
+        handler.post {
+            if (clients.containsKey(tile.privateId) || connecting.contains(tile.privateId)) {
+                // Handshake already in flight — ring as soon as it authenticates.
+                pendingRing += tile.privateId
+                ringStatus[tile.name] = "session connecting — ring queued"
+            } else {
+                ensureSession(tile, ringWhenReady = true)
+            }
+        }
+    }
+
+    private fun handleEvent(tile: com.localtrack.app.data.RegisteredTile, event: TileGattClient.Event) {
+        Log.i(TAG, "gatt ${tile.name}: $event")
+        when (event) {
+            is TileGattClient.Event.Authenticated -> handler.post {
+                // A held connection pauses FEED advertising — count it as in range so the
+                // map dot stays green instead of going stale.
+                lastSeen[tile.privateId] = System.currentTimeMillis()
+                connecting.remove(tile.privateId)
+                liveSessions += tile.privateId
+                if (pendingRing.remove(tile.privateId)) {
+                    ringStatus[tile.name] = "authenticated — sending ring command"
+                    RingLog.add("Authenticated for ${tile.name} → sending ring(5)")
+                    clients[tile.privateId]?.ring(5)
+                } else {
+                    ringStatus[tile.name] = "session live (tile button presses will ring the phone)"
+                    RingLog.add("auto-session: ${tile.name} LIVE — presses will ring the phone")
+                }
+            }
+            is TileGattClient.Event.TdtClick -> handler.post {
+                lastSeen[tile.privateId] = System.currentTimeMillis() // proof of life while connected
+                RingLog.add("TdtClick(${event.double}) from ${tile.name} → RING!")
+                startRing(tile.name) // single or double click both ring
+            }
+            is TileGattClient.Event.Failed -> handler.post {
+                dropSession(tile, "failed: ${event.message}")
+            }
+            is TileGattClient.Event.Disconnected -> handler.post {
+                val wasMidHandshake = pendingRing.contains(tile.privateId)
+                dropSession(tile, if (wasMidHandshake) "disconnected before handshake finished" else "session dropped")
+            }
+            else -> Unit
+        }
+    }
+
+    /** Removes a dead client; ads arriving afterwards trigger a backoff-limited retry. */
+    private fun dropSession(tile: com.localtrack.app.data.RegisteredTile, status: String) {
+        clients.remove(tile.privateId)
+        connecting.remove(tile.privateId)
+        liveSessions.remove(tile.privateId)
+        pendingRing.remove(tile.privateId)
+        ringStatus[tile.name] = status
+        RingLog.add("${tile.name}: $status — auto-retry in ${RECONNECT_BACKOFF_MS / 1000}s")
+    }
+
+    /** Accepts hex (even length) or base64; returns null if neither decodes. */
+    private fun decodeSecret(raw: String): ByteArray? {
+        val s = raw.trim().replace(Regex("\\s"), "")
+        return runCatching {
+            if (s.isNotEmpty() && s.length % 2 == 0 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            } else {
+                android.util.Base64.decode(s, android.util.Base64.DEFAULT)
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    // ------------------------------------------------------------------ ring
+
+    private fun startRing(tileName: String) {
+        if (ringingTile != null) return // already ringing; ignore extra clicks
+        ringingTile = tileName
+        Log.i(TAG, "RING! button pressed on $tileName")
+
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
+            // Alarm usage plays even in silent/DND mode (API 28+; stream type fallback below).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            } else {
+                @Suppress("DEPRECATION")
+                streamType = android.media.AudioManager.STREAM_ALARM
+            }
+            play()
+        }
+        startVibration()
+        showRingNotification(tileName)
+        handler.postDelayed(ringRepeat, RING_REPEAT_MS)
+    }
+
+    private val ringRepeat = object : Runnable {
+        override fun run() {
+            if (ringingTile == null) return
+            val rt = ringtone
+            if (rt != null && !rt.isPlaying) rt.play()
+            handler.postDelayed(this, RING_REPEAT_MS)
+        }
+    }
+
+    private fun stopRing() {
+        if (ringingTile == null) {
+            RingLog.add("stopRing: nothing was ringing")
+            return
+        }
+        ringingTile = null
+        handler.removeCallbacks(ringRepeat)
+        ringtone?.stop()
+        ringtone = null
+        vibrator().cancel()
+        notifManager.cancel(RING_NOTIFICATION_ID)
+        RingLog.add("ring stopped")
+    }
+
+    private fun vibrator(): android.os.Vibrator {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = getSystemService(android.os.VibratorManager::class.java)
+            return vm?.defaultVibrator ?: @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+        }
+        @Suppress("DEPRECATION")
+        return getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+    }
+
+    private fun startVibration() {
+        val v = vibrator()
+        if (!v.hasVibrator()) return
+        // Waveform repeating from index 1: off-on-off ... forever until cancel().
+        v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 600, 400), 0))
+    }
+
+    private fun showRingNotification(tileName: String) {
+        // Transient notification (own channel): shown only while the phone is
+        // actively ringing, with its own Stop action; gone when the ring stops.
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, TrackingService::class.java).setAction(ACTION_STOP_RING),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val tapIntent = PendingIntent.getActivity(
+            this, 2, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CH_RING)
+            .setSmallIcon(android.R.drawable.ic_menu_call)
+            .setContentTitle("Tile button pressed")
+            .setContentText("$tileName is looking for you")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setContentIntent(tapIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .build()
+        notifManager.notify(RING_NOTIFICATION_ID, notification)
+        RingLog.add("ring notification shown (Stop action attached)")
+    }
+
+    private fun createChannel(id: String, name: String, importance: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(id, name, importance)
+            notifManager.createNotificationChannel(channel)
+        }
+    }
 }

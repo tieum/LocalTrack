@@ -169,7 +169,7 @@ object RingLog {
 }
 
 /** Build marker so one screenshot tells us which build is installed. */
-const val BUILD_MARKER = "12-29x"
+const val BUILD_MARKER = "12-29y"
 
 class MainActivity : ComponentActivity() {
 
@@ -390,7 +390,7 @@ class MainActivity : ComponentActivity() {
                     // alive — presence broke after backgrounding because the scan died
                     // silently under a surviving scanner object; Stop→Start fixed it,
                     // so just do that piece. Only while armed, never resurrect a Stop.
-                    if (prefs.trackingEnabled) TileScanService.refreshScan(this@MainActivity)
+                    if (prefs.trackingEnabled) TrackingService.refreshScan(this@MainActivity)
                     tracking = TrackingService.isRunning
                     armed = prefs.trackingEnabled
                     batteryOptimizedOut = isIgnoringBatteryOptimizations()
@@ -429,8 +429,8 @@ class MainActivity : ComponentActivity() {
                 // died, or an optimistic tap may have been rejected by the OS.
                 tracking = TrackingService.isRunning
                 armed = prefs.trackingEnabled
-                detections = TileScanService.snapshot()
-                ringStatus = TileScanService.ringStatusSnapshot()
+                detections = TrackingService.snapshot()
+                ringStatus = TrackingService.ringStatusSnapshot()
                 scanStatus = TileScanner.scanStatusText()
                 recentAds = TileScanner.recentEvents()
                 ignoredAds = TileScanner.ignoredAdCount()
@@ -483,15 +483,14 @@ class MainActivity : ComponentActivity() {
                 Button(onClick = {
                     if (tracking || armed) {
                         // Deterministic stop: clear the armed flag FIRST, then kill
-                        // both services directly. The old path routed through
+                        // the service directly. The old path routed through
                         // startForegroundService(ACTION_STOP), which depended on a
                         // TrackingService instance surviving onCreate — when promotion
                         // had failed after boot the service was a zombie, Stop did
-                        // nothing, and TileScanService kept ringing the phone.
+                        // nothing, and the ring kept going.
                         prefs.trackingEnabled = false
                         RingLog.add("ui: user stopped tracking")
                         stopService(Intent(this@MainActivity, TrackingService::class.java))
-                        stopService(Intent(this@MainActivity, TileScanService::class.java))
                         tracking = false
                         armed = false
                     } else {
@@ -585,7 +584,7 @@ class MainActivity : ComponentActivity() {
                         if (!tile.authKey.isNullOrBlank()) {
                             Button(
                                 enabled = inRange,
-                                onClick = { TileScanService.ringTile(this@MainActivity, tile.privateId) }
+                                onClick = { TrackingService.ringTile(this@MainActivity, tile.privateId) }
                             ) {
                                 Text("Ring")
                             }
