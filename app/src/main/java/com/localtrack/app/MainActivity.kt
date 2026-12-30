@@ -169,7 +169,7 @@ object RingLog {
 }
 
 /** Build marker so one screenshot tells us which build is installed. */
-const val BUILD_MARKER = "12-30a"
+const val BUILD_MARKER = "12-30b"
 
 class MainActivity : ComponentActivity() {
 

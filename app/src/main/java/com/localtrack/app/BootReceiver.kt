@@ -64,6 +64,36 @@ class BootReceiver : BroadcastReceiver() {
                 Log.i(TAG, "Alarm resume fired; starting tracking")
                 tryStartTracking(context)
             }
+
+            ACTION_HEARTBEAT -> {
+                // 12-30b keep-alive: One UI kills the whole LocalTrack process even
+                // with battery optimization ignored ("Unrestricted", not sleeping),
+                // taking the foreground notification — and tile→phone ringing — down
+                // with it. This exact alarm fires every HEARTBEAT_INTERVAL_MS while
+                // tracking is armed; if the service is dead we restart it (alarm
+                // receivers are a background-start exemption) and chain the next beat.
+                if (!Prefs.get(context).trackingEnabled) {
+                    // Not armed → stop the chain (user pressed Stop).
+                    RingLog.add("heartbeat: chain stopped — tracking not armed")
+                    return
+                }
+                if (TrackingService.isRunning) {
+                    // Alive: reschedule silently — no log line, or we'd flush the
+                    // ring buffer with "ok" beats and lose the interesting evidence.
+                    scheduleHeartbeat(context)
+                    return
+                }
+                RingLog.add("heartbeat: service was DEAD → restarting (process was killed)")
+                Log.i(TAG, "Heartbeat found service dead; restarting tracking")
+                val started = tryStartTracking(context)
+                if (!started) {
+                    // Direct start blocked — the resume-alarm fallback inside
+                    // tryStartTracking's caller isn't wired here, so schedule one.
+                    RingLog.add("heartbeat: direct start blocked → resume alarm set")
+                    scheduleResumeAlarm(context)
+                }
+                scheduleHeartbeat(context)
+            }
         }
     }
 
@@ -84,8 +114,51 @@ class BootReceiver : BroadcastReceiver() {
         private const val TAG = "BootReceiver"
         private const val NOTIFICATION_ID_UPDATE_NUDGE = 101
         const val ACTION_RESUME_TRACKING = "com.localtrack.app.action.RESUME_TRACKING"
+        const val ACTION_HEARTBEAT = "com.localtrack.app.action.HEARTBEAT"
         private const val RESUME_REQUEST_CODE = 102
+        private const val HEARTBEAT_REQUEST_CODE = 103
         private const val RESUME_DELAY_MS = 3_000L
+
+        /** Keep-alive beat interval: worst case we're back ~15 min after a kill. */
+        const val HEARTBEAT_INTERVAL_MS = 900_000L // 15 min
+
+        /**
+         * Starts (or re-arms) the heartbeat chain: a one-shot exact alarm that, on
+         * each fire, restarts [TrackingService] if it was killed and schedules the
+         * next beat. Idempotent — same request code + FLAG_CANCEL_CURRENT, so the
+         * service and receiver can both call it without stacking alarms.
+         */
+        fun scheduleHeartbeat(context: Context) {
+            try {
+                val pi = PendingIntent.getBroadcast(
+                    context, HEARTBEAT_REQUEST_CODE,
+                    Intent(context, BootReceiver::class.java).setAction(ACTION_HEARTBEAT),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT
+                )
+                val am = context.getSystemService(android.app.AlarmManager::class.java)
+                am.setExactAndAllowWhileIdle(
+                    android.app.AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + HEARTBEAT_INTERVAL_MS,
+                    pi
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not schedule heartbeat alarm", e)
+                RingLog.add("heartbeat: scheduling FAILED (${e.javaClass.simpleName})")
+            }
+        }
+
+        /** Cancels a pending heartbeat (user pressed Stop / tracking disarmed). */
+        fun cancelHeartbeat(context: Context) {
+            try {
+                val pi = PendingIntent.getBroadcast(
+                    context, HEARTBEAT_REQUEST_CODE,
+                    Intent(context, BootReceiver::class.java).setAction(ACTION_HEARTBEAT),
+                    PendingIntent.FLAG_IMMUTABLE
+                )
+                context.getSystemService(android.app.AlarmManager::class.java).cancel(pi)
+            } catch (_: Exception) {
+            }
+        }
 
         /**
          * Exact alarms are a background-start exemption — whoever fires this receiver

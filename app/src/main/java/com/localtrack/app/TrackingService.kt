@@ -63,6 +63,11 @@ import kotlin.math.sqrt
  *  Battery tuning (12-30a / M6): BALANCED GPS priority with a 10-minute request
  *  interval, and idle authenticated GATT sessions are dropped after 10 minutes of
  *  no button press (they reconnect on the next advertisement).
+ *
+ *  Keep-alive (12-30b): One UI kills the whole process even when battery
+ *  optimization is ignored — taking the foreground notification (and tile→phone
+ *  ringing) with it. While armed, a 15-minute exact-alarm heartbeat
+ *  ([BootReceiver.scheduleHeartbeat]) restarts the service if it was killed.
  */
 class TrackingService : LifecycleService() {
 
@@ -238,6 +243,7 @@ class TrackingService : LifecycleService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 Prefs.get(this).trackingEnabled = false
+                BootReceiver.cancelHeartbeat(this) // disarm the keep-alive chain too
                 stopRing()
                 stopEverything()
                 stopSelf()
@@ -270,6 +276,11 @@ class TrackingService : LifecycleService() {
                 startLocationUpdates()
                 ensureScanning()
             }
+        }
+        // 12-30b keep-alive: arm the heartbeat chain on every non-stop intent so a
+        // One UI process kill is recovered within ~15 min without opening the app.
+        if (intent?.action != ACTION_STOP) {
+            BootReceiver.scheduleHeartbeat(this)
         }
         startWatchdog()
         return START_STICKY
