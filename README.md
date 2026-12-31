@@ -57,3 +57,6 @@ marker is shown on the in-app Diagnostics screen.
 Personal project, provided as-is. It only works with tiles you own and whose secrets you
 obtained from your own Tile account. Reverse-engineering notes are for interoperability
 with your own devices.
+
+---
+*This project was developed with AI assistance: OpenCode (Qwen4 35B A3B UD).*
